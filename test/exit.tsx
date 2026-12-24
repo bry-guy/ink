@@ -114,9 +114,11 @@ test('don’t exit while raw mode is active', async (t: TestContext) => {
 		);
 
 		let output = '';
+		let hasStarted = false;
 
 		term.onData(data => {
-			if (data === 's') {
+			if (!hasStarted && data.includes('s')) {
+				hasStarted = true;
 				setTimeout(() => {
 					isExitedBeforeQuit = isExited;
 					term.write('q');

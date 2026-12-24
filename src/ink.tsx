@@ -32,6 +32,7 @@ import {
 	type KittyFlagName,
 	resolveFlags,
 } from './kitty-keyboard.js';
+import {type LocalEchoHint, localEchoQuery} from './local-echo-hints.js';
 import {isTty, type OutputStream} from './stream.js';
 
 const noop = () => {};
@@ -268,6 +269,8 @@ export default class Ink {
 	private readonly options: Options;
 	private readonly log: LogUpdate;
 	private cursorPosition: CursorPosition | undefined;
+	private localEchoHint: LocalEchoHint | undefined;
+	private localEchoSupported = false;
 	private readonly throttledLog:
 		LogUpdate | DebouncedFunc<(output: string) => void>;
 
@@ -375,6 +378,10 @@ export default class Ink {
 		this.log.setCursorPosition(position);
 	};
 
+	setLocalEchoHint = (hint: LocalEchoHint | undefined): void => {
+		this.localEchoHint = hint;
+	};
+
 	// Must stay referentially stable across `render()` calls: it feeds into App's
 	// `setRawMode` identity, so a new function per `rerender()` would make every
 	// `useInput`/`usePaste` re-run its raw-mode effect and reset the input parser,
@@ -383,8 +390,25 @@ export default class Ink {
 		this.finishKittyDetection?.(true);
 	};
 
+	handleLocalEchoQueryResponse = (version: string): void => {
+		if (!this.canUseLocalEchoHints() || this.isUnmounted || this.isSuspended) {
+			return;
+		}
+
+		if (version !== '1') {
+			this.disableLocalEchoHints();
+			return;
+		}
+
+		this.localEchoSupported = true;
+		this.syncLocalEchoHint();
+		this.log.flushLocalEchoHint();
+	};
+
 	// Same stability requirement as `handleKittyQueryResponse`.
 	handleInputReady = (): void => {
+		this.queryLocalEchoHints();
+
 		if (!this.pendingKittyFlags) {
 			this.enableKittyProtocol();
 			return;
@@ -396,6 +420,11 @@ export default class Ink {
 	};
 
 	// Same stability requirement as `handleKittyQueryResponse`. App calls this right before it turns raw mode off.
+	handleRawModeDisable = (): void => {
+		this.disableKittyProtocol();
+		this.disableLocalEchoHints();
+	};
+
 	disableKittyProtocol = (): void => {
 		if (
 			!this.kittyProtocolEnabled ||
@@ -432,6 +461,7 @@ export default class Ink {
 		// Clear() resets log-update's cursor state, so replay the latest cursor intent
 		// before restoring output after external stdout/stderr writes.
 		this.log.setCursorPosition(this.cursorPosition);
+		this.syncLocalEchoHint();
 		this.log(
 			this.lastOutputToRender === ''
 				? this.lastOutput + '\n'
@@ -990,6 +1020,7 @@ export default class Ink {
 			isUnmounting: this.isUnmounting,
 		});
 		this.lastTerminalHeight = viewportRows;
+		this.syncLocalEchoHint();
 
 		if (
 			!shouldClearTerminal &&
@@ -1075,6 +1106,46 @@ export default class Ink {
 		this.lastOutput = output;
 		this.lastOutputToRender = outputToRender;
 		this.lastOutputHeight = outputHeight;
+	}
+
+	private canUseLocalEchoHints(): boolean {
+		return (
+			this.interactive &&
+			!this.options.debug &&
+			!this.isScreenReaderEnabled &&
+			isTty(this.options.stdin) &&
+			Boolean(this.options.stdout.isTTY)
+		);
+	}
+
+	private queryLocalEchoHints(): void {
+		if (
+			!this.canUseLocalEchoHints() ||
+			this.isUnmounted ||
+			this.isSuspended ||
+			!getWritableStreamState(this.options.stdout).canWriteToStdout
+		) {
+			return;
+		}
+
+		this.disableLocalEchoHints();
+		this.writeBestEffort(this.options.stdout, localEchoQuery);
+	}
+
+	private disableLocalEchoHints(): void {
+		this.localEchoSupported = false;
+		this.syncLocalEchoHint();
+		if (getWritableStreamState(this.options.stdout).canWriteToStdout) {
+			this.log.flushLocalEchoHint();
+		}
+	}
+
+	private syncLocalEchoHint(): void {
+		this.log.setLocalEchoHint(
+			this.localEchoSupported && !this.isUnmounting
+				? this.localEchoHint
+				: undefined,
+		);
 	}
 
 	private initKittyKeyboard(): void {
@@ -1187,6 +1258,7 @@ export default class Ink {
 			// Flush any pending render/log so the child starts from a settled screen.
 			settleThrottle(this.throttledOnRender, canWriteToStdout);
 			settleThrottle(this.throttledLog, canWriteToStdout);
+			this.disableLocalEchoHints();
 
 			if (canWriteToStdout) {
 				// Erase Ink's current frame, then show the cursor and re-arm the hide.
@@ -1284,13 +1356,15 @@ export default class Ink {
 					writeToStdout={this.writeToStdout}
 					writeToStderr={this.writeToStderr}
 					setCursorPosition={this.setCursorPosition}
+					setLocalEchoHint={this.setLocalEchoHint}
 					onExit={this.handleAppExit}
 					onWaitUntilRenderFlush={this.waitUntilRenderFlush}
 					onSuspendTerminal={this.suspendTerminal}
 					onRegisterInputControl={this.registerInputControl}
 					onKittyQueryResponse={this.handleKittyQueryResponse}
+					onLocalEchoQueryResponse={this.handleLocalEchoQueryResponse}
 					onInputReady={this.handleInputReady}
-					onRawModeDisable={this.disableKittyProtocol}
+					onRawModeDisable={this.handleRawModeDisable}
 				>
 					<RootNodeContext value={this.rootNode}>{node}</RootNodeContext>
 				</App>
@@ -1453,6 +1527,7 @@ export default class Ink {
 
 			// Cancel any in-progress auto-detection before checking protocol state
 			this.finishKittyDetection?.(false);
+			this.localEchoSupported = false;
 
 			if (canWriteToStdout) {
 				if (this.kittyProtocolEnabled) {

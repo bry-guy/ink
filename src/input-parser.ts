@@ -1,6 +1,8 @@
 const escape = '\u{1B}';
 const pasteStart = '\u{1B}[200~';
 const pasteEnd = '\u{1B}[201~';
+const osc7600Prefix = '\u{1B}]7600;';
+const maxOsc7600BodyLength = 1024;
 
 export type InputEvent = string | {readonly paste: string};
 
@@ -172,6 +174,56 @@ type ParsedEscapeSequence =
 			readonly nextIndex: number;
 	  };
 
+// A complete OSC 7600 sequence is one event, so its reply never reaches `useInput` as text. Its body is checked by the caller.
+const parseOsc7600Sequence = (
+	input: string,
+	startIndex: number,
+): ParsedSequence => {
+	const available = Math.min(osc7600Prefix.length, input.length - startIndex);
+	if (
+		input.slice(startIndex, startIndex + available) !==
+		osc7600Prefix.slice(0, available)
+	) {
+		return undefined;
+	}
+
+	if (available < osc7600Prefix.length) {
+		return 'pending';
+	}
+
+	for (
+		let index = startIndex + osc7600Prefix.length;
+		index < input.length;
+		index++
+	) {
+		if (index - startIndex - osc7600Prefix.length >= maxOsc7600BodyLength) {
+			return undefined;
+		}
+
+		if (input[index] === '\u{07}') {
+			return {
+				sequence: input.slice(startIndex, index + 1),
+				nextIndex: index + 1,
+			};
+		}
+
+		if (input[index] === escape) {
+			if (index + 1 >= input.length) {
+				return 'pending';
+			}
+
+			return input[index + 1] === '\\'
+				? {
+						sequence: input.slice(startIndex, index + 2),
+						nextIndex: index + 2,
+					}
+				: undefined;
+		}
+	}
+
+	return 'pending';
+};
+
 const parseEscapeSequence = (
 	input: string,
 	escapeIndex: number,
@@ -199,6 +251,15 @@ const parseEscapeSequence = (
 			sequence: input.slice(escapeIndex, escapeIndex + 2),
 			nextIndex: escapeIndex + 2,
 		};
+	}
+
+	const osc7600Sequence = parseOsc7600Sequence(input, escapeIndex);
+	if (osc7600Sequence === 'pending') {
+		return 'pending';
+	}
+
+	if (osc7600Sequence) {
+		return osc7600Sequence;
 	}
 
 	const controlSequence = parseControlSequence(input, escapeIndex, 1);

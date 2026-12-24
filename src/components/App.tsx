@@ -17,6 +17,11 @@ import {
 	type InputEvent,
 } from '../input-parser.js';
 import parseKeypress from '../parse-keypress.js';
+import {
+	isLocalEchoSequence,
+	parseLocalEchoReply,
+	type LocalEchoHint,
+} from '../local-echo-hints.js';
 import {getRawModeStream, type OutputStream} from '../stream.js';
 import AppContext, {type SuspendTerminal} from './AppContext.js';
 import StdinContext from './StdinContext.js';
@@ -46,6 +51,7 @@ type Props = {
 	readonly onWaitUntilRenderFlush: () => Promise<void>;
 	readonly onSuspendTerminal: SuspendTerminal;
 	readonly onKittyQueryResponse: () => void;
+	readonly onLocalEchoQueryResponse: (version: string) => void;
 	readonly onInputReady: () => void;
 	readonly onRawModeDisable: () => void;
 	readonly onRegisterInputControl: (
@@ -53,6 +59,7 @@ type Props = {
 		resumeInput: () => void,
 	) => void;
 	readonly setCursorPosition: (position: CursorPosition | undefined) => void;
+	readonly setLocalEchoHint: (hint: LocalEchoHint | undefined) => void;
 	readonly interactive: boolean;
 	readonly renderThrottleMs: number;
 };
@@ -91,10 +98,12 @@ function App({
 	onWaitUntilRenderFlush,
 	onSuspendTerminal,
 	onKittyQueryResponse,
+	onLocalEchoQueryResponse,
 	onInputReady,
 	onRawModeDisable,
 	onRegisterInputControl,
 	setCursorPosition,
+	setLocalEchoHint,
 	interactive,
 	renderThrottleMs,
 }: Props): React.ReactNode {
@@ -329,6 +338,15 @@ function App({
 		const handleInputEvent = (event: InputEvent): void => {
 			if (typeof event === 'string') {
 				// Protocol replies are consumed here; bracketed paste stays literal.
+				if (isLocalEchoSequence(event)) {
+					const version = parseLocalEchoReply(event);
+					if (version !== undefined) {
+						onLocalEchoQueryResponse(version);
+					}
+
+					return;
+				}
+
 				// eslint-disable-next-line no-control-regex, regexp/no-control-character -- Kitty keyboard query replies start with ESC.
 				if (/^\u{1B}\[\?\d+u$/u.test(event)) {
 					onKittyQueryResponse();
@@ -374,6 +392,7 @@ function App({
 		clearPendingInputFlush,
 		schedulePendingInputFlush,
 		onKittyQueryResponse,
+		onLocalEchoQueryResponse,
 	]);
 
 	const attachReadableListener = useCallback((): void => {
@@ -789,8 +808,9 @@ function App({
 	const cursorContextValue = useMemo(
 		() => ({
 			setCursorPosition,
+			setLocalEchoHint,
 		}),
-		[setCursorPosition],
+		[setCursorPosition, setLocalEchoHint],
 	);
 
 	const focusContextValue = useMemo(

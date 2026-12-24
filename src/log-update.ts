@@ -12,6 +12,11 @@ import {
 	buildEraseFrame,
 	hideCursorEscape,
 } from './cursor-helpers.js';
+import {
+	type LocalEchoHint,
+	formatLocalEchoHint,
+	localEchoOff,
+} from './local-echo-hints.js';
 
 export type {CursorPosition} from './cursor-helpers.js';
 
@@ -22,10 +27,56 @@ export type LogUpdate = {
 	sync: (text: string) => void;
 	setCursorPosition: (position: CursorPosition | undefined) => void;
 	isCursorDirty: () => boolean;
+	setLocalEchoHint: (hint: LocalEchoHint | undefined) => void;
+	flushLocalEchoHint: () => void;
 	willRender: (text: string) => boolean;
 	// Where the last render or sync left the real cursor, relative to the top of that frame. Undefined when no cursor position was active or after clear, reset or done.
 	getCursorPosition: () => CursorPosition | undefined;
 	(text: string): boolean;
+};
+
+// Tracks the hint the terminal has live, so a frame ends with a hint only when it changed, and a live hint is turned off with `-`.
+const createLocalEchoState = (stream: OutputStream) => {
+	let hint: LocalEchoHint | undefined;
+	// The sequence the terminal has live, or undefined when no hint is live.
+	let liveSequence: string | undefined;
+
+	const getNextSequence = (
+		activeCursor: CursorPosition | undefined,
+	): string | undefined =>
+		activeCursor && hint ? formatLocalEchoHint(hint) : undefined;
+
+	const isDirty = (activeCursor: CursorPosition | undefined): boolean =>
+		getNextSequence(activeCursor) !== liveSequence;
+
+	const update = (activeCursor: CursorPosition | undefined): string => {
+		const nextSequence = getNextSequence(activeCursor);
+		const output =
+			nextSequence ?? (liveSequence === undefined ? '' : localEchoOff);
+		liveSequence = nextSequence;
+		return output;
+	};
+
+	const flush = (activeCursor: CursorPosition | undefined): void => {
+		if (isDirty(activeCursor)) {
+			stream.write(update(activeCursor));
+		}
+	};
+
+	return {
+		set(nextHint: LocalEchoHint | undefined): void {
+			hint = nextHint;
+		},
+		isDirty,
+		update,
+		flush,
+		clear(): void {
+			flush(undefined);
+		},
+		reset(): void {
+			liveSequence = undefined;
+		},
+	};
 };
 
 // Count visible lines in a string, ignoring the trailing empty element
@@ -41,6 +92,7 @@ const createStandard = (
 	stream: OutputStream,
 	{showCursor = false} = {},
 ): LogUpdate => {
+	const localEcho = createLocalEchoState(stream);
 	let previousLineCount = 0;
 	let previousOutput = '';
 	let hasHiddenCursor = false;
@@ -78,8 +130,13 @@ const createStandard = (
 			previousCursorPosition,
 		);
 
-		if (!hasChanges(text, activeCursor)) {
+		if (!hasChanges(text, activeCursor) && !localEcho.isDirty(activeCursor)) {
 			return false;
+		}
+
+		if (text === previousOutput && !hasCursorChanged) {
+			localEcho.flush(activeCursor);
+			return true;
 		}
 
 		const lines = text.split('\n');
@@ -88,6 +145,7 @@ const createStandard = (
 			activeCursor,
 			getViewportRows(stream),
 		);
+		const localEchoSuffix = localEcho.update(activeCursor);
 
 		if (text === previousOutput && hasCursorChanged) {
 			stream.write(
@@ -97,7 +155,7 @@ const createStandard = (
 					previousCursorPosition,
 					cursorPosition: activeCursor,
 					viewportRows: getViewportRows(stream),
-				}),
+				}) + localEchoSuffix,
 			);
 		} else {
 			previousOutput = text;
@@ -109,7 +167,11 @@ const createStandard = (
 			// Rows above the viewport are in scrollback and can't be erased.
 			const eraseCount = Math.min(previousLineCount, getViewportRows(stream));
 			stream.write(
-				returnPrefix + ansiEscapes.eraseLines(eraseCount) + text + cursorSuffix,
+				returnPrefix +
+					ansiEscapes.eraseLines(eraseCount) +
+					text +
+					cursorSuffix +
+					localEchoSuffix,
 			);
 			previousLineCount = lines.length;
 		}
@@ -121,6 +183,7 @@ const createStandard = (
 	};
 
 	render.clear = () => {
+		localEcho.clear();
 		stream.write(
 			buildEraseFrame(
 				previousLineCount,
@@ -136,6 +199,7 @@ const createStandard = (
 	};
 
 	render.done = () => {
+		localEcho.clear();
 		if (previousCursorPosition) {
 			// Leave the terminal at the output bottom before discarding the cursor position.
 			stream.write(
@@ -157,6 +221,7 @@ const createStandard = (
 	};
 
 	render.reset = () => {
+		localEcho.reset();
 		previousOutput = '';
 		previousLineCount = 0;
 		previousCursorPosition = undefined;
@@ -171,8 +236,11 @@ const createStandard = (
 		previousOutput = text;
 		previousLineCount = lines.length;
 
-		if (!activeCursor && wasCursorShown) {
-			stream.write(hideCursorEscape);
+		if (!activeCursor) {
+			localEcho.clear();
+			if (wasCursorShown) {
+				stream.write(hideCursorEscape);
+			}
 		}
 
 		if (activeCursor) {
@@ -181,7 +249,7 @@ const createStandard = (
 					lines.length - 1,
 					activeCursor,
 					getViewportRows(stream),
-				),
+				) + localEcho.update(activeCursor),
 			);
 		}
 
@@ -196,7 +264,16 @@ const createStandard = (
 	};
 
 	render.isCursorDirty = () => isCursorDirty;
-	render.willRender = (text: string) => hasChanges(text, getActiveCursor());
+	render.setLocalEchoHint = localEcho.set;
+	render.flushLocalEchoHint = () => {
+		localEcho.flush(previousCursorPosition);
+	};
+
+	render.willRender = (text: string) => {
+		const activeCursor = getActiveCursor();
+		return hasChanges(text, activeCursor) || localEcho.isDirty(activeCursor);
+	};
+
 	render.getCursorPosition = () => previousCursorPosition;
 
 	return render;
@@ -206,6 +283,7 @@ const createIncremental = (
 	stream: OutputStream,
 	{showCursor = false} = {},
 ): LogUpdate => {
+	const localEcho = createLocalEchoState(stream);
 	let previousLines: string[] = [];
 	let previousOutput = '';
 	let previousColumns = stream.columns;
@@ -244,8 +322,13 @@ const createIncremental = (
 			previousCursorPosition,
 		);
 
-		if (!hasChanges(text, activeCursor)) {
+		if (!hasChanges(text, activeCursor) && !localEcho.isDirty(activeCursor)) {
 			return false;
+		}
+
+		if (text === previousOutput && !hasCursorChanged) {
+			localEcho.flush(activeCursor);
+			return true;
 		}
 
 		const areColumnsUnchanged = previousColumns === stream.columns;
@@ -253,6 +336,7 @@ const createIncremental = (
 		const nextLines = text.split('\n');
 		const visibleCount = visibleLineCount(nextLines, text);
 		const previousVisible = visibleLineCount(previousLines, previousOutput);
+		const localEchoSuffix = localEcho.update(activeCursor);
 
 		if (text === previousOutput && hasCursorChanged) {
 			stream.write(
@@ -262,7 +346,7 @@ const createIncremental = (
 					previousCursorPosition,
 					cursorPosition: activeCursor,
 					viewportRows: getViewportRows(stream),
-				}),
+				}) + localEchoSuffix,
 			);
 			previousCursorPosition = activeCursor ? {...activeCursor} : undefined;
 			previousViewportRows = getViewportRows(stream);
@@ -292,7 +376,11 @@ const createIncremental = (
 			);
 			const eraseCount = Math.min(previousLines.length, viewportRows);
 			stream.write(
-				returnPrefix + ansiEscapes.eraseLines(eraseCount) + text + cursorSuffix,
+				returnPrefix +
+					ansiEscapes.eraseLines(eraseCount) +
+					text +
+					cursorSuffix +
+					localEchoSuffix,
 			);
 			wasCursorShown = activeCursor !== undefined;
 			previousCursorPosition = activeCursor ? {...activeCursor} : undefined;
@@ -358,7 +446,7 @@ const createIncremental = (
 			activeCursor,
 			getViewportRows(stream),
 		);
-		buffer.push(cursorSuffix);
+		buffer.push(cursorSuffix + localEchoSuffix);
 
 		stream.write(buffer.join(''));
 
@@ -371,6 +459,7 @@ const createIncremental = (
 	};
 
 	render.clear = () => {
+		localEcho.clear();
 		stream.write(
 			buildEraseFrame(
 				previousLines.length,
@@ -386,6 +475,7 @@ const createIncremental = (
 	};
 
 	render.done = () => {
+		localEcho.clear();
 		if (previousCursorPosition) {
 			// Leave the terminal at the output bottom before discarding the cursor position.
 			stream.write(
@@ -407,6 +497,7 @@ const createIncremental = (
 	};
 
 	render.reset = () => {
+		localEcho.reset();
 		previousOutput = '';
 		previousLines = [];
 		previousCursorPosition = undefined;
@@ -422,8 +513,11 @@ const createIncremental = (
 		previousOutput = text;
 		previousLines = lines;
 
-		if (!activeCursor && wasCursorShown) {
-			stream.write(hideCursorEscape);
+		if (!activeCursor) {
+			localEcho.clear();
+			if (wasCursorShown) {
+				stream.write(hideCursorEscape);
+			}
 		}
 
 		if (activeCursor) {
@@ -432,7 +526,7 @@ const createIncremental = (
 					lines.length - 1,
 					activeCursor,
 					getViewportRows(stream),
-				),
+				) + localEcho.update(activeCursor),
 			);
 		}
 
@@ -447,7 +541,16 @@ const createIncremental = (
 	};
 
 	render.isCursorDirty = () => isCursorDirty;
-	render.willRender = (text: string) => hasChanges(text, getActiveCursor());
+	render.setLocalEchoHint = localEcho.set;
+	render.flushLocalEchoHint = () => {
+		localEcho.flush(previousCursorPosition);
+	};
+
+	render.willRender = (text: string) => {
+		const activeCursor = getActiveCursor();
+		return hasChanges(text, activeCursor) || localEcho.isDirty(activeCursor);
+	};
+
 	render.getCursorPosition = () => previousCursorPosition;
 
 	return render;

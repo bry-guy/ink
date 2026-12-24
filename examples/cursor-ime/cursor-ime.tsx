@@ -39,14 +39,19 @@ const wrappedPosition = (text: string, offset: number, columns: number) => {
 		y++;
 	}
 
-	return {x: stringWidth(rows[y]!.slice(0, rowOffset)), y};
+	return {
+		x: stringWidth(rows[y]!.slice(0, rowOffset)),
+		y,
+		rowOffset,
+		rows,
+	};
 };
 
 function App() {
 	// `cursor` is a string index that always sits on a grapheme boundary.
 	const [state, setState] = useState({text: '', cursor: 0});
 	const {text, cursor} = state;
-	const {setCursorPosition} = useCursor();
+	const {setCursorPosition, setLocalEchoHint} = useCursor();
 	const {columns} = useWindowSize();
 
 	// Several keys can arrive before the next render, so every edit is computed from the previous state.
@@ -117,6 +122,18 @@ function App() {
 		columns,
 	);
 	setCursorPosition({x: position.x, y: headingRows + position.y});
+
+	// Word-wrapping across multiple rows can reflow adjacent rows on insert or delete, so only hint while the input fits on one row.
+	const row = position.rows[0]!;
+	setLocalEchoHint(
+		position.rows.length === 1 && row.startsWith(prompt)
+			? {
+					before: stringWidth(row.slice(prompt.length, position.rowOffset)),
+					after: stringWidth(row.slice(position.rowOffset, -1)),
+					room: Math.max(0, columns - position.x),
+				}
+			: undefined,
+	);
 
 	return (
 		<Box flexDirection="column">

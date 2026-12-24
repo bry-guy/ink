@@ -2577,6 +2577,23 @@ Type: `number`
 
 Row position from the top of the Ink output (0 = first line).
 
+#### setLocalEchoHint(hint)
+
+Declare a [Local Echo Hint (OSC 7600)](https://github.com/bry-guy/ghossh/blob/main/spec/local-echo-hints.md) for the active cursor position so supporting terminals can echo plain typing locally over slow links. Pass `undefined` to turn hints off (for example on blur or for masked/password fields).
+
+Ink queries the terminal once raw mode is enabled (and again after `suspendTerminal()` resumes) and consumes the reply before `useInput` sees it. It writes the hint at the end of each frame whose text, cursor or hint changed, and sends the off sequence (`-`) when the hint is cleared, suspended, or unmounted. Nothing other than the query is written unless the terminal replies with `v=1`. Ink does not send an input byte count, so the terminal works out what each hint covers from the frame's text.
+
+##### hint
+
+Type: `object | undefined`
+
+- `before` (`number`, default `0`): Text cells before the caret on the caret's row that ops may move over or erase.
+- `after` (`number`, default `0`): Text cells from the caret to the end of the text on the caret's row.
+- `room` (`number`, required): Cells from the caret to the end of the field on the caret's row, counting the caret's cell.
+- `ops` (`string`, default `'ibm'`): Allowed operations (`i` insert, `b` backspace, `d` delete, `m` left/right, `e` home/end, `r` overwrite).
+- `excluded` (`string`): Characters that are not plain inserts in this field and must stop prediction.
+- `caret` (`'t' | 'r'`, default `'t'`): `'t'` for the terminal cursor, `'r'` for a reverse-video cell drawn by the app.
+
 ### useIsScreenReaderEnabled()
 
 A React hook that returns whether a screen reader is enabled.

@@ -133,6 +133,7 @@ for (const hasPasteHook of [false, true]) {
 
 		// The empty write is the one `resume()` waits on, so the redraw has reached the terminal by the time it resolves.
 		t.assert.deepStrictEqual(stdout.getWrites().slice(writesAtHandoff), [
+			'\u{1B}]7600;?\u{1B}\\',
 			...(hasPasteHook ? ['\u{1B}[?2004h'] : []),
 			bsu,
 			`\u{1B}${hideCursor}`,

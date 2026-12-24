@@ -191,9 +191,29 @@ export const reconstructTerminalLines = (
 		}
 	};
 
+	const findOscEnd = (text: string, startIndex: number): number => {
+		for (let index = startIndex; index < text.length; index++) {
+			if (text[index] === '\u{07}') {
+				return index;
+			}
+
+			if (text[index] === esc && text[index + 1] === '\\') {
+				return index + 1;
+			}
+		}
+
+		return text.length;
+	};
+
 	const write = (text: string): void => {
 		for (let i = 0; i < text.length; i++) {
 			const char = text[i]!;
+
+			if (char === esc && text[i + 1] === ']') {
+				// Skip OSC sequences ending in BEL or ST — no buffer effect.
+				i = findOscEnd(text, i + 2);
+				continue;
+			}
 
 			if (char === esc && text[i + 1] === '[') {
 				// Parse a CSI sequence: esc [ params finalByte
